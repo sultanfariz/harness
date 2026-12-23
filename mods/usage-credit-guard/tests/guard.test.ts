@@ -22,11 +22,12 @@ function handlers() {
   return registered
 }
 
-function startTurnStep(handler, usage, answer, event = input) {
+function startTurnStep(handler, usage, answer, event = input, baseUrl) {
   let calls = 0
   let resolveAsked
   const asked = new Promise(resolve => { resolveAsked = resolve })
   const $ = {
+    env: { get: async () => baseUrl },
     session: { usage: async () => usage },
     ui: { ask: async (question, options) => { resolveAsked({ question, options }); return answer() } },
   }
@@ -43,9 +44,10 @@ function startTurnStep(handler, usage, answer, event = input) {
   return { done, asked }
 }
 
-async function runModelApi(handler, usage, answer, called = false) {
+async function runModelApi(handler, usage, answer, called = false, baseUrl) {
   let calls = 0
   const $ = {
+    env: { get: async () => baseUrl },
     session: { usage: async () => usage },
     ui: { ask: async (question, options) => { $.askArgs = { question, options }; return answer() } },
   }
@@ -102,14 +104,46 @@ test('usage read failure and UI rejection deny by default', async () => {
   expect(result.usage).toBe(null)
 })
 
-test('an approval applies to one request only', async () => {
+test('an approval covers every request in the same turn', async () => {
   const hook = handlers()['turn.step']
-  const first = startTurnStep(hook, limits(100, 100), () => 'Allow this request')
+  let asks = 0
+  const first = startTurnStep(hook, limits(100, 100), () => { asks += 1; return 'Allow this prompt' })
   const firstResult = await first.done
-  const second = startTurnStep(hook, limits(100, 100), () => 'Stop')
+  const second = startTurnStep(hook, limits(100, 100), () => { asks += 1; return 'Stop' }, { ...input, turnId: input.turnId, index: 3 })
   const secondResult = await second.done
   expect(firstResult.calls).toBe(1)
-  expect(secondResult.calls).toBe(0)
+  expect(secondResult.calls).toBe(1)
+  expect(asks).toBe(1)
+})
+
+test('a new turn asks again after the approved turn completes', async () => {
+  const hooks = handlers()
+  const decide = () => 'Allow this prompt'
+  const first = await startTurnStep(hooks['turn.step'], limits(100, 100), decide, { ...input, turnId: 'turn-one' }).done
+  expect(first.calls).toBe(1)
+  await hooks['turn.complete']({}, { turnId: 'turn-one', agentId: undefined }, async () => ({ text: '' }))
+  const second = await startTurnStep(hooks['turn.step'], limits(100, 100), () => 'Stop', { ...input, turnId: 'turn-two' }).done
+  expect(second.calls).toBe(0)
+})
+
+test('an approved prompt covers subagent turns and model API calls during the turn', async () => {
+  const hooks = handlers()
+  await hooks['turn.start']({}, { turnId: 'main-turn', text: 'work' }, async () => ({ turnId: 'main-turn' }))
+  const first = await startTurnStep(hooks['turn.step'], limits(100, 100), () => 'Allow this prompt', { ...input, turnId: 'main-turn' }).done
+  expect(first.calls).toBe(1)
+  await hooks['turn.start']({}, { turnId: 'sub-turn', agentId: 'agent-1', text: 'sub' }, async () => ({ turnId: 'sub-turn' }))
+  const sub = await startTurnStep(hooks['turn.step'], limits(100, 100), () => { throw new Error('subagent step must not ask') }, { ...input, turnId: 'sub-turn', agentId: 'agent-1' }).done
+  expect(sub.calls).toBe(1)
+  for (const event of ['model.complete', 'model.fork', 'model.classify']) {
+    const allowed = await runModelApi(hooks[event], limits(100, 100), () => { throw new Error('model API during approved turn must not ask') })
+    expect(allowed.calls).toBe(1)
+  }
+  await hooks['turn.complete']({}, { turnId: 'main-turn', agentId: undefined }, async () => ({ text: '' }))
+  const afterMain = await startTurnStep(hooks['turn.step'], limits(100, 100), () => { throw new Error('approved subagent turn must finish without asking') }, { ...input, turnId: 'sub-turn', agentId: 'agent-1', index: 4 }).done
+  expect(afterMain.calls).toBe(1)
+  await hooks['turn.complete']({}, { turnId: 'sub-turn', agentId: 'agent-1' }, async () => ({ text: '' }))
+  const nextMain = await startTurnStep(hooks['turn.step'], limits(100, 100), () => 'Stop', { ...input, turnId: 'main-turn-2' }).done
+  expect(nextMain.calls).toBe(0)
 })
 
 test('concurrent approvals stay bound to their own blocked request', async () => {
@@ -120,7 +154,8 @@ test('concurrent approvals stay bound to their own blocked request', async () =>
   const questions = await Promise.all([first.asked, second.asked])
   expect(questions[0].options[0]).toBe('Stop')
   expect(questions[1].options[0]).toBe('Stop')
-  decisions.find(item => item.id === 'seven').resolve('Allow this request')
+  expect(questions[0].options[1]).toBe('Allow this prompt')
+  decisions.find(item => item.id === 'seven').resolve('Allow this prompt')
   decisions.find(item => item.id === 'five').resolve('Stop')
   const [a, b] = await Promise.all([first.done, second.done])
   expect(a.calls).toBe(0)
@@ -137,6 +172,7 @@ test('all three mod model APIs require the request-scoped approval', async () =>
     expect(stopped.result.deny).toContain('seven-day usage is at or above 100%')
     expect(stopped.askArgs.options[0]).toBe('Stop')
     const allowed = await runModelApi(registered[event], limits(20, 100), () => 'Allow this request')
+    expect(allowed.askArgs.options[1]).toBe('Allow this request')
     expect(allowed.calls).toBe(1)
   }
 })
@@ -509,4 +545,64 @@ test('engine compaction result refreshes status without a model dispatch', async
   expect(result.tokensAfter).toBe(12345)
   expect(calls).toBe(1)
   expect(JSON.stringify(status)).toContain('context: 12,345 tokens')
+})
+
+test('DeepSeek skips Claude quota approvals across all covered request APIs', async () => {
+  const hooks = handlers()
+  const endpoint = 'https://api.deepseek.com/anthropic'
+  const decide = () => { throw new Error('DeepSeek must not ask for Claude quota approval') }
+  expect((await startTurnStep(hooks['turn.step'], { rateLimits: [] }, decide, input, endpoint).done).calls).toBe(1)
+  for (const event of ['model.complete', 'model.fork', 'model.classify']) {
+    expect((await runModelApi(hooks[event], { rateLimits: [] }, decide, false, endpoint)).calls).toBe(1)
+  }
+})
+
+test('unknown or lookalike endpoints retain the Claude quota guard', async () => {
+  for (const endpoint of [undefined, 'invalid', 'https://api.anthropic.com', 'https://api.deepseek.com.example.com', 'https://api.deepseek.com@example.com', 'http://api.deepseek.com']) {
+    const result = await startTurnStep(handlers()['turn.step'], { rateLimits: [] }, () => 'Stop', input, endpoint).done
+    expect(result.calls).toBe(0)
+  }
+})
+
+test('DeepSeek status uses a local estimate until a reported context count arrives', async () => {
+  const hooks = handlers()
+  let status
+  let estimates = 0
+  const $ = {
+    env: { get: async () => 'https://api.deepseek.com/anthropic' },
+    session: { usage: async args => {
+      if (args) {
+        expect(args.breakdown).toBe('summary')
+        estimates += 1
+        return { context: { breakdown: { totalTokens: 12345 } }, rateLimits: [] }
+      }
+      return { context: { window: 128000 }, rateLimits: [] }
+    } },
+    ui: { status: text => { status = text } },
+  }
+  await hooks['session.start']($, {}, async () => ({}))
+  expect(status).toBe('Context usage · context: ~12,345 tokens')
+  await hooks['session.measure']($, { context: { tokens: 15000 }, rateLimits: [], changed: ['context'] }, async () => ({}))
+  expect(status).toBe('Context usage · context: 15,000 tokens')
+  expect(estimates).toBe(1)
+  await hooks['session.compact']($, { trigger: 'manual' }, async () => ({ messages: [], tokensAfter: 1200 }))
+  expect(status).toBe('Context usage · context: 1,200 tokens')
+  expect(estimates).toBe(1)
+})
+
+test('DeepSeek estimate failures and malformed counts stay unknown without quota warnings', async () => {
+  for (const totalTokens of [undefined, NaN, -1, '123', 1.5, Infinity, 0]) {
+    const hooks = handlers()
+    let status
+    const $ = {
+      env: { get: async () => 'https://api.deepseek.com/anthropic' },
+      session: { usage: async () => ({ context: { breakdown: { totalTokens } }, rateLimits: [] }) },
+      ui: { status: text => { status = text } },
+    }
+    await hooks['session.start']($, {}, async () => ({}))
+    expect(status).toBe(`Context usage · context: ${totalTokens === 0 ? '~0' : '?'} tokens`)
+    $.session.usage = async () => { throw new Error('unavailable') }
+    await hooks['session.start']($, {}, async () => ({}))
+    expect(status).toBe('Context usage · context: ? tokens')
+  }
 })

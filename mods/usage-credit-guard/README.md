@@ -29,16 +29,16 @@ From the `mods/` directory, load your working copy for one session:
 claude --plugin-dir "$PWD/usage-credit-guard"
 ```
 
-For the `.claudeb` profile, replace `claude` with `claudeb`. This flag is for local development; installed users can start Claude normally. Spending approvals remain request-scoped and are never saved as a permanent exception.
+For the `.claudeb` profile, replace `claude` with `claudeb`. This flag is for local development; installed users can start Claude normally. Spending approval covers one prompt's agentic loop and is never saved as a permanent exception.
 
 ## Approval behavior
 
 The guard presents an AskUserQuestion dialog with these choices:
 
-- **Stop** (first choice): deny this request.
-- **Allow this request**: send only the request currently waiting for approval.
+- **Stop** (first choice): deny this prompt.
+- **Allow this prompt**: allow the prompt's requests, including later tool-call steps, subagent turns, and model API calls made during the turn, until the turn ends.
 
-Approval applies only to the one request waiting in that dialog. It does not change a setting, carry over to another request, or create a stored exception. Each later request is checked against the next usage reading: if a limit is still reached, the guard asks again; once both readings are below 100%, requests proceed without approval. Dismissing the dialog, entering other text, or having no available UI denies the request. In non-interactive sessions, the guard cannot ask and denies when approval is required. The dialog uses Claude Code’s AskUserQuestion tool; other loaded mods can hook that call, so trust the mods enabled in the session.
+Approval applies to the prompt whose request is waiting in that dialog. It does not change a setting, carry over to the next user prompt, or create a stored exception. When the turn ends, the next prompt is checked against the next usage reading: if a limit is still reached, the guard asks again; once both readings are below 100%, requests proceed without approval. Separate model API calls made outside an approved turn ask for their own request-scoped approval. Dismissing the dialog, entering other text, or having no available UI denies the request. In non-interactive sessions, the guard cannot ask and denies when approval is required. The dialog uses Claude Code’s AskUserQuestion tool; other loaded mods can hook that call, so trust the mods enabled in the session.
 
 ## What it checks
 
@@ -59,6 +59,12 @@ After startup, the status line under the prompt shows the latest reported five-h
 The context count is the last response's input tokens, including uncached, cache-written, and cache-read tokens. It uses Claude Code's reported count, not a percentage converted back to tokens or a cumulative session total. Before the first response, it shows `context: ? tokens`. When main-conversation compaction finishes, it immediately shows Claude Code's reported post-compaction conversation size, or `?` if unavailable. The next usage measurement replaces that count with the latest response's input count; it may also show `?` while no response for the new window is available. Skipped compactions, background precomputation, and subagent compactions do not replace the main context count. Reading it does not trigger a model or token-counting request.
 
 Values vary by account. An unknown reading appears as `?`; a reading at or above 100% adds `approval required`. The line updates at startup and when Claude Code reports a usage measurement, such as after a turn or a rate-limit percentage change. It is not a live poll.
+
+### DeepSeek
+
+When `ANTHROPIC_BASE_URL` points to `https://api.deepseek.com`, the mod displays only context usage and does not gate requests against Claude subscription quotas. DeepSeek spending is not capped by this mod. Other endpoints keep the existing guard behavior, including approval when Claude quota data is unknown.
+
+If the reported input count is unavailable, this mode requests a local `summary` breakdown and shows its estimated token count with `~`, for example `Context usage · context: ~12,345 tokens`. No token-counting or model request is sent. The count updates on usage measurements and after main-conversation compaction; if both the report and estimate are unavailable, it stays `?`.
 
 ## Confirm the mod loaded
 

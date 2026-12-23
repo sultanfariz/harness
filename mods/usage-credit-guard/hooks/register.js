@@ -47,7 +47,17 @@ function consumeResets(usage, observedResets) {
   }
 }
 
+async function isDeepSeek($) {
+  try {
+    const endpoint = new URL(await $.env.get('ANTHROPIC_BASE_URL'))
+    return endpoint.protocol === 'https:' && endpoint.hostname === 'api.deepseek.com'
+  } catch {
+    return false
+  }
+}
+
 async function checkUsage($, observedResets) {
+  if (await isDeepSeek($)) return { blocked: false }
   const usage = await $.session.usage()
   const limits = usage?.rateLimits
   if (!Array.isArray(limits)) return { blocked: true, reason: 'Usage data is unavailable' }
@@ -83,19 +93,30 @@ function resetReason(reason, relevant) {
   return resetTimes.length ? `${reason}; ${resetTimes.join('; ')}` : reason
 }
 
-function usageStatus(rateLimits, observedResets, context) {
+function usageStatus(rateLimits, observedResets, context, contextOnly) {
   const [fiveHour, sevenDay] = usageWindows(rateLimits, observedResets)
   const five = fiveHour?.percentUsed
   const seven = sevenDay?.percentUsed
   const display = limit => limit?.reset ? 'reset' : Number.isFinite(limit?.percentUsed) && limit.percentUsed >= 0 ? `${limit.percentUsed}%` : '?'
   const approvalRequired = !Number.isFinite(five) || five < 0 || !Number.isFinite(seven) || seven < 0 || five >= 100 || seven >= 100
   const tokens = Number.isSafeInteger(context?.tokens) && context.tokens >= 0 ? context.tokens.toLocaleString('en-US') : '?'
-  return `Guard active · 5h: ${display(fiveHour)} · weekly: ${display(sevenDay)} · context: ${tokens} tokens${approvalRequired ? ' · approval required' : ''}`
+  const contextText = `context: ${context?.estimated && tokens !== '?' ? '~' : ''}${tokens} tokens`
+  if (contextOnly) return `Context usage · ${contextText}`
+  return `Guard active · 5h: ${display(fiveHour)} · weekly: ${display(sevenDay)} · ${contextText}${approvalRequired ? ' · approval required' : ''}`
 }
 
-function showUsageStatus($, rateLimits, observedResets, context) {
+async function showUsageStatus($, rateLimits, observedResets, context) {
+  const contextOnly = await isDeepSeek($)
+  if (contextOnly && !(Number.isSafeInteger(context?.tokens) && context.tokens >= 0)) {
+    try {
+      const usage = await $.session.usage({ breakdown: 'summary' })
+      context = { tokens: usage?.context?.breakdown?.totalTokens, estimated: true }
+    } catch {
+      // Keep an unknown count when even the local estimate is unavailable.
+    }
+  }
   try {
-    const result = $.ui.status(usageStatus(rateLimits, observedResets, context))
+    const result = $.ui.status(usageStatus(rateLimits, observedResets, context, contextOnly))
     if (result && typeof result.catch === 'function') result.catch(() => {})
   } catch {
     // Display failures must not affect session lifecycle or request gates.
@@ -105,19 +126,22 @@ function showUsageStatus($, rateLimits, observedResets, context) {
 async function refreshUsageStatus($, observedResets, context) {
   try {
     const usage = await $.session.usage()
-    showUsageStatus($, usage?.rateLimits, observedResets, context ?? usage?.context)
+    await showUsageStatus($, usage?.rateLimits, observedResets, context ?? usage?.context)
   } catch {
-    showUsageStatus($, undefined, observedResets, context)
+    await showUsageStatus($, undefined, observedResets, context)
   }
 }
 
-async function allowBlocked($, reason, description) {
+async function allowBlocked($, reason, description, scope) {
+  const option = scope === 'prompt' ? 'Allow this prompt' : 'Allow this request'
+  const subject = scope === 'prompt' ? "this prompt's requests" : 'this request'
+  const unit = scope === 'prompt' ? 'prompt' : 'request'
   try {
     const answer = await $.ui.ask(
-      `Usage credit guard: ${reason}. This request may use paid usage credits. Allow this one ${description}?`,
-      ['Stop', 'Allow this request'],
+      `Usage credit guard: ${reason}. This ${unit} may use paid usage credits. Allow ${subject} for ${description}?`,
+      ['Stop', option],
     )
-    return answer === 'Allow this request'
+    return answer === option
   } catch {
     return false
   }
@@ -125,9 +149,26 @@ async function allowBlocked($, reason, description) {
 
 export function register(on) {
   const observedResets = new Map()
+  const approvedTurns = new Set()
+  let activeMainTurnId = null
+  const isActiveTurnApproved = () => activeMainTurnId !== null && approvedTurns.has(activeMainTurnId)
 
   on('session.end', ($, e, next) => {
     observedResets.clear()
+    approvedTurns.clear()
+    activeMainTurnId = null
+    return next(e)
+  })
+
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) activeMainTurnId = e.turnId
+    else if (isActiveTurnApproved()) approvedTurns.add(e.turnId)
+    return next(e)
+  })
+
+  on('turn.complete', ($, e, next) => {
+    approvedTurns.delete(e.turnId)
+    if (e.agentId === undefined && activeMainTurnId === e.turnId) activeMainTurnId = null
     return next(e)
   })
 
@@ -136,8 +177,8 @@ export function register(on) {
     return next(e)
   })
 
-  on('session.measure', ($, e, next) => {
-    showUsageStatus($, e.rateLimits, observedResets, e.context)
+  on('session.measure', async ($, e, next) => {
+    await showUsageStatus($, e.rateLimits, observedResets, e.context)
     return next(e)
   })
 
@@ -151,6 +192,11 @@ export function register(on) {
   })
 
   on('turn.step', async function* ($, e, next) {
+    if (approvedTurns.has(e.turnId) || (e.agentId !== undefined && isActiveTurnApproved())) {
+      approvedTurns.add(e.turnId)
+      return yield* next(e)
+    }
+
     let usage
     try {
       usage = await checkUsage($, observedResets)
@@ -158,8 +204,12 @@ export function register(on) {
       usage = { blocked: true, reason: 'Usage data could not be read' }
     }
 
-    if (usage.blocked && !(await allowBlocked($, usage.reason, `request for ${e.model}`))) {
+    if (usage.blocked && !(await allowBlocked($, usage.reason, e.model, 'prompt'))) {
       return stopped(e, usage.reason)
+    }
+    if (usage.blocked) {
+      approvedTurns.add(e.turnId)
+      if (e.agentId === undefined) activeMainTurnId = e.turnId
     }
     consumeResets(usage, observedResets)
     return yield* next(e)
@@ -168,20 +218,21 @@ export function register(on) {
   })
 
   // These are separate paid-request APIs exposed to mods, outside turn.step.
-  on('model.complete', ($, e, next) => guardModelApi($, e, next, observedResets)).catch(refuseModelApiFailure)
-  on('model.fork', ($, e, next) => guardModelApi($, e, next, observedResets)).catch(refuseModelApiFailure)
-  on('model.classify', ($, e, next) => guardModelApi($, e, next, observedResets)).catch(refuseModelApiFailure)
+  on('model.complete', ($, e, next) => guardModelApi($, e, next, observedResets, isActiveTurnApproved)).catch(refuseModelApiFailure)
+  on('model.fork', ($, e, next) => guardModelApi($, e, next, observedResets, isActiveTurnApproved)).catch(refuseModelApiFailure)
+  on('model.classify', ($, e, next) => guardModelApi($, e, next, observedResets, isActiveTurnApproved)).catch(refuseModelApiFailure)
 }
 
-async function guardModelApi($, e, next, observedResets) {
+async function guardModelApi($, e, next, observedResets, isTurnApproved) {
+  if (isTurnApproved()) return next(e)
   let usage
   try {
     usage = await checkUsage($, observedResets)
   } catch {
     usage = { blocked: true, reason: 'Usage data could not be read' }
   }
-  const description = e.model ? `request for ${e.model}` : 'model API request'
-  if (usage.blocked && !(await allowBlocked($, usage.reason, description))) {
+  const description = e.model ? e.model : 'model API call'
+  if (usage.blocked && !(await allowBlocked($, usage.reason, description, 'request'))) {
     return { deny: `Request stopped by usage-credit-guard: ${usage.reason}.` }
   }
   consumeResets(usage, observedResets)
